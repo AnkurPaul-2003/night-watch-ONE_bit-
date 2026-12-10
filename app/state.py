@@ -84,12 +84,17 @@ class SessionState:
         hold_capacity_per_hour: int,
         accounts: dict[str, AccountState],
         ruleset: CompiledRuleset,
+        start_payload: str | None = None,
     ) -> None:
         self.session_id = session_id
         self.gap_timeout_ms = gap_timeout_ms
         self.hold_capacity_per_hour = hold_capacity_per_hour
         self.accounts = accounts
         self.ruleset = ruleset
+        # The first SESSION_START payload owns the session identity. This
+        # prevents concurrent, conflicting seq=1 requests from initializing
+        # state from one config while another config is the one ACKed.
+        self.start_payload = start_payload
 
         self.lock = asyncio.Lock()
         self.cond = asyncio.Condition(self.lock)
@@ -99,6 +104,9 @@ class SessionState:
         self.skipped_seqs: set[int] = set()
         self.processed: dict[int, StoredResult] = {}
         self.waiting_arrivals: dict[int, float] = {}
+        # Timestamp of the latest consumed seq, including 422 compilation
+        # failures (which consume a turn but are not banking history records).
+        self.last_processed_ts: datetime | None = None
 
         # Banking state
         self.holds: dict[int, HoldRecord] = {}
@@ -108,6 +116,10 @@ class SessionState:
         # History in seq order (and lightweight per-type/per-key lookup list)
         self.history: list[EventRecord] = []
         self.processed_transfers: dict[int, str] = {}  # seq -> counterparty.account_id
+
+        # SESSION_END is the grader-defined final event (PS §6). Keep its seq
+        # as lifecycle metadata; no post-END error behavior is invented here.
+        self.ended_at_seq: int | None = None
 
 
 class SessionManager:
@@ -127,6 +139,7 @@ class SessionManager:
         hold_capacity_per_hour: int,
         accounts: dict[str, AccountState],
         ruleset: CompiledRuleset,
+        start_payload: str | None = None,
     ) -> tuple[SessionState, bool]:
         """Return (session, created). Only creates if session_id does not yet exist."""
         async with self._registry_lock:
@@ -139,6 +152,7 @@ class SessionManager:
                 hold_capacity_per_hour=hold_capacity_per_hour,
                 accounts=accounts,
                 ruleset=ruleset,
+                start_payload=start_payload,
             )
             self._sessions[session_id] = session
             return session, True

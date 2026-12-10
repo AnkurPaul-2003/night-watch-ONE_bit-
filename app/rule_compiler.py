@@ -290,6 +290,11 @@ def _parse_condition(expr: str, literals: list[str], parens: list[str]) -> dict[
             return {"all": []}
         return {"any": []}
 
+    # Negation applies to the entire expression/group it introduces (Rule Language §1.7).
+    m_not = re.match(r"^it is not the case that\s+(.+)$", expr, flags=re.IGNORECASE)
+    if m_not:
+        return {"not": _parse_condition(m_not.group(1).strip(), literals, parens)}
+
     # Explicit group headers with colon
     m_all_hdr = re.match(
         r"^(?:all of these|all of the following|three things come together|two things come together|"
@@ -318,11 +323,6 @@ def _parse_condition(expr: str, literals: list[str], parens: list[str]) -> dict[
     or_parts = _split_top_level(expr, ("or",))
     if len(or_parts) > 1:
         return {"any": [_parse_condition(p, literals, parens) for p in or_parts]}
-
-    # Negation: "it is not the case that ..."
-    m_not = re.match(r"^it is not the case that\s+(.+)$", expr, flags=re.IGNORECASE)
-    if m_not:
-        return {"not": _parse_condition(m_not.group(1).strip(), literals, parens)}
 
     # Unwrap "both A and B"
     m_both = re.match(r"^both\s+(.+)$", expr, flags=re.IGNORECASE)

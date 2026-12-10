@@ -1,4 +1,4 @@
-"""Event fields, built-in facts, and all 43 Keyword Table features (Rule Language §1.5-1.6, §2)."""
+"""Event fields, built-in facts, and all 49 Keyword Table features (Rule Language §1.5-1.6, §2)."""
 
 from __future__ import annotations
 
@@ -252,7 +252,7 @@ def compute_feature(
     event: dict[str, Any],
     event_ts: datetime,
 ) -> Any:
-    """Compute one of the 43 Keyword Table f.* features."""
+    """Compute one of the 49 Keyword Table f.* features."""
     spec = FEATURE_SPECS.get(name)
     if spec is None:
         return MISSING

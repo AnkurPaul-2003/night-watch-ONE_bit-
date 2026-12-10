@@ -136,29 +136,50 @@ def _validate_session_config(config: Any) -> None:
         config,
         ("night_start", "night_end", "hold_capacity_per_hour", "gap_timeout_ms", "accounts", "rules"),
     )
-    parse_dhaka_timestamp(config["night_start"])
-    parse_dhaka_timestamp(config["night_end"])
+    night_start = parse_dhaka_timestamp(config["night_start"])
+    night_end = parse_dhaka_timestamp(config["night_end"])
+    if night_end < night_start:
+        raise ValidationError(400, "INVALID_FIELD")
     _require_int(config, "hold_capacity_per_hour", min_value=0)
     _require_int(config, "gap_timeout_ms", min_value=0)
     accounts = config["accounts"]
     if type(accounts) is not list:
         raise ValidationError(400, "INVALID_FIELD")
+
+    # PS §7.5: one customer owns exactly one account. A duplicate account_id
+    # would be silently overwritten by main.py's dict construction; a repeated
+    # customer_id would give one customer multiple configured accounts.
+    seen_account_ids: set[str] = set()
+    seen_customer_ids: set[str] = set()
     for acct in accounts:
         if type(acct) is not dict:
             raise ValidationError(400, "INVALID_FIELD")
         _require_fields(acct, ("account_id", "customer_id", "balance"))
-        _require_str(acct, "account_id", allow_empty=False)
-        _require_str(acct, "customer_id", allow_empty=False)
+        account_id = _require_str(acct, "account_id", allow_empty=False)
+        customer_id = _require_str(acct, "customer_id", allow_empty=False)
         _require_int(acct, "balance")
+        if account_id in seen_account_ids or customer_id in seen_customer_ids:
+            # The spec defines no duplicate-specific error; INVALID_FIELD is
+            # its existing code for an impossible configuration value.
+            raise ValidationError(400, "INVALID_FIELD")
+        seen_account_ids.add(account_id)
+        seen_customer_ids.add(customer_id)
     if type(config["rules"]) is not dict:
         raise ValidationError(400, "INVALID_FIELD")
+
+
+def _reject_non_json_constant(value: str) -> None:
+    """Python's JSON decoder accepts NaN/Infinity by default; RFC JSON does not."""
+    raise ValueError(f"Invalid JSON constant: {value}")
 
 
 def parse_and_validate_raw_body(raw_body: bytes) -> dict[str, Any]:
     """Parse raw request bytes and validate envelope & type-specific schema (except session/account lookup)."""
     try:
-        data = json.loads(raw_body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        data = json.loads(
+            raw_body.decode("utf-8"), parse_constant=_reject_non_json_constant
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         raise ValidationError(400, "MALFORMED_JSON") from exc
 
     if type(data) is not dict:
@@ -174,8 +195,15 @@ def parse_and_validate_raw_body(raw_body: bytes) -> dict[str, Any]:
 
     _require_str(data, "session_id", allow_empty=False)
     _require_int(data, "seq", min_value=1)
-    parse_dhaka_timestamp(data["ts"])
-    parse_dhaka_timestamp(data["received_at"])
+    event_ts = parse_dhaka_timestamp(data["ts"])
+    received_at = parse_dhaka_timestamp(data["received_at"])
+    if received_at < event_ts:
+        raise ValidationError(400, "INVALID_FIELD")
+
+    # PS §6: seq=1 is always SESSION_START. Reject impossible start positions
+    # before creating any session state.
+    if ev_type == "SESSION_START" and data["seq"] != 1:
+        raise ValidationError(400, "INVALID_FIELD")
 
     if ev_type == "SESSION_START":
         _require_fields(data, ("config",))
@@ -290,17 +318,51 @@ def parse_and_validate_raw_body(raw_body: bytes) -> dict[str, Any]:
     return data
 
 
-def validate_session_accounts(event: dict[str, Any], account_ids: set[str] | frozenset[str]) -> None:
-    """Verify account_id and INTERNAL counterparty.account_id belong to session config.accounts."""
+def validate_session_accounts(
+    event: dict[str, Any], accounts: dict[str, Any]
+) -> None:
+    """Validate account existence and the customer's account ownership.
+
+    PS §7.4 says account_id is always the account of the event's customer;
+    §7.5 says each customer owns exactly one account. The spec has no
+    ownership-specific error code, so a mismatched relationship is INVALID_FIELD.
+    """
     ev_type = event["type"]
-    if ev_type in MONEY_TYPES:
-        if event["account_id"] not in account_ids:
+    if ev_type not in MONEY_TYPES:
+        return
+
+    account_id = event["account_id"]
+    account = accounts.get(account_id)
+    if account is None:
+        raise ValidationError(400, "UNKNOWN_ACCOUNT")
+
+    if event["customer"]["id"] != account.customer_id:
+        raise ValidationError(400, "INVALID_FIELD")
+
+    if ev_type == "TRANSFER" and event["rail"] == "INTERNAL":
+        counterparty_account_id = event["counterparty"]["account_id"]
+        if counterparty_account_id not in accounts:
             raise ValidationError(400, "UNKNOWN_ACCOUNT")
-        if ev_type == "TRANSFER" and event["rail"] == "INTERNAL":
-            if event["counterparty"]["account_id"] not in account_ids:
-                raise ValidationError(400, "UNKNOWN_ACCOUNT")
+        # PS §7.4 defines INTERNAL as a transfer to another A- account.
+        # A self-transfer is therefore an impossible field value, not an
+        # unknown account (the account itself is present in config.accounts).
+        if counterparty_account_id == account_id:
+            raise ValidationError(400, "INVALID_FIELD")
 
 
 def canonical_payload(event: dict[str, Any]) -> str:
     """Serialize payload canonically so bool vs int (True vs 1) never collides."""
     return json.dumps(event, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def validate_event_timestamp_order(event: dict[str, Any], previous_ts: datetime | None) -> None:
+    """Enforce the PS §7.2 guarantee that event timestamps strictly rise with seq.
+
+    Called only when the event reaches its turn, so out-of-order network delivery
+    is handled by the sequencer rather than mistaken for timestamp disorder.
+    """
+    if previous_ts is None:
+        return
+    current_ts = parse_dhaka_timestamp(event["ts"])
+    if current_ts <= previous_ts:
+        raise ValidationError(400, "INVALID_FIELD")

@@ -39,7 +39,9 @@ def eval_condition(node: dict[str, Any], ctx: FactContext) -> bool:
     if op == "eq":
         return _strict_eq(val, target)
     if op == "neq":
-        return not _strict_eq(val, target)
+        # §1.4: neq accepts only a value of the same JSON type as the fact.
+        # A type mismatch is false, not a successful inequality.
+        return type(val) is type(target) and val != target
 
     if op in ("gt", "gte", "lt", "lte"):
         if not is_strict_int(val) or not is_strict_int(target):

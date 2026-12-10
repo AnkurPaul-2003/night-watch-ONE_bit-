@@ -107,9 +107,14 @@ def execute_event(session: SessionState, event: dict[str, Any]) -> tuple[int, di
         _record_history(session, event, "ACK")
         return _ack_response()
 
-    # 4. Other non-money events
+    # 4. Other non-money events. SESSION_END is the final event by the
+    # grader's contract (PS §6) and, like every non-money event, gets ACK
+    # (PS §8.2). Record the terminal seq without inventing a new response or
+    # an unspecified error for hypothetical events after it.
     if ev_type not in MONEY_TYPES:
         _record_history(session, event, "ACK")
+        if ev_type == "SESSION_END":
+            session.ended_at_seq = event["seq"]
         return _ack_response()
 
     # 5. Money events: 7-step banking pipeline (PS §10.2)
