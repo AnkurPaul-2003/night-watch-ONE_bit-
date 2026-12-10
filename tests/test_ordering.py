@@ -103,3 +103,84 @@ async def test_422_takes_seq_turn_and_keeps_previous_rules(client):
     r3 = await client.post("/decide", json=_bill(3, amount=200))
     assert r3.status_code == 200
     assert r3.json()["balance_after"] == 9800
+
+
+@pytest.mark.asyncio
+async def test_processed_seq_payload_mismatch_precedes_session_account_validation(client):
+    assert (await client.post("/decide", json=_start())).status_code == 200
+    original = _bill(2, amount=100)
+    first = await client.post("/decide", json=original)
+    assert first.status_code == 200
+
+    changed = copy.deepcopy(original)
+    changed["account_id"] = "A-DOES-NOT-EXIST"
+    mismatch = await client.post("/decide", json=changed)
+    assert mismatch.status_code == 409
+    assert mismatch.json() == {"error": "PAYLOAD_MISMATCH"}
+
+
+@pytest.mark.asyncio
+async def test_invalid_out_of_order_event_does_not_start_gap_or_take_seq(client):
+    assert (await client.post("/decide", json=_start(gap_timeout_ms=40))).status_code == 200
+
+    invalid_seq3 = _bill(3, amount=100)
+    invalid_seq3["account_id"] = "A-MISSING"
+    invalid = await client.post("/decide", json=invalid_seq3)
+    assert invalid.status_code == 400
+    assert invalid.json() == {"error": "UNKNOWN_ACCOUNT"}
+
+    # Since the invalid seq=3 did not enter the sequencer, seq=2 is not skipped.
+    seq2 = await client.post("/decide", json=_bill(2, amount=100))
+    assert seq2.status_code == 200
+    seq3 = await client.post("/decide", json=_bill(3, amount=100))
+    assert seq3.status_code == 200
+    assert seq3.json()["balance_after"] == 9800
+
+
+@pytest.mark.asyncio
+async def test_event_timestamps_must_increase_in_seq_order_without_consuming_invalid_seq(client):
+    assert (await client.post("/decide", json=_start())).status_code == 200
+
+    invalid = _bill(2, amount=100)
+    invalid["ts"] = "2026-12-10T22:00:00+06:00"  # equal to seq=1 timestamp
+    invalid["received_at"] = "2026-12-10T22:00:01+06:00"
+    response = await client.post("/decide", json=invalid)
+    assert response.status_code == 400
+    assert response.json() == {"error": "INVALID_FIELD"}
+
+    # Corrected payload at the same seq is accepted; invalid input consumed no turn.
+    valid = _bill(2, amount=100)
+    response = await client.post("/decide", json=valid)
+    assert response.status_code == 200
+    assert response.json()["balance_after"] == 9900
+
+
+@pytest.mark.asyncio
+async def test_timestamp_order_tracks_422_events_that_consume_a_turn(client):
+    assert (await client.post("/decide", json=_start())).status_code == 200
+    bad_update = {
+        "session_id": "S-ORD",
+        "seq": 2,
+        "type": "RULES_UPDATE",
+        "ts": "2026-12-10T22:02:00+06:00",
+        "received_at": "2026-12-10T22:02:01+06:00",
+        "rules": {
+            "version": "R-BAD",
+            "default": {"decision": "APPROVE", "reason": "NONE"},
+            "rules": [{"id": "X-1", "priority": 1, "enabled": True, "text": "unparseable rule text"}],
+        },
+    }
+    failed = await client.post("/decide", json=bad_update)
+    assert failed.status_code == 422
+
+    seq3 = _bill(3, amount=100)
+    seq3["ts"] = "2026-12-10T22:01:30+06:00"
+    seq3["received_at"] = "2026-12-10T22:02:02+06:00"
+    invalid = await client.post("/decide", json=seq3)
+    assert invalid.status_code == 400
+    assert invalid.json() == {"error": "INVALID_FIELD"}
+
+    seq3["ts"] = "2026-12-10T22:03:00+06:00"
+    seq3["received_at"] = "2026-12-10T22:03:01+06:00"
+    valid = await client.post("/decide", json=seq3)
+    assert valid.status_code == 200
